@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Phase 4: Solar Map with Cost-Benefit Analysis</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+     integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+     crossorigin=""/>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+     integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+     crossorigin=""></script>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+
+    <script src="https://unpkg.com/wellknown@0.5.0/wellknown.js"></script>
+
+    <style>
+        body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; display: flex; flex-direction: column; height: 100vh; }
+        #controls { 
+            padding: 10px; 
+            background-color: #f8f8f8; 
+            border-bottom: 1px solid #ccc; 
+            box-shadow: 0 1px 5px rgba(0,0,0,0.1);
+            z-index: 1000;
+        }
+        #main-container {
+            display: flex;
+            flex-grow: 1;
+        }
+        #map { 
+            flex-grow: 1; /* Map takes up remaining width */
+        }
+        #sidebar {
+            width: 350px; /* Fixed width for the side dock */
+            background-color: #fff;
+            padding: 15px;
+            box-shadow: -2px 0 5px rgba(0,0,0,0.1);
+            overflow-y: auto;
+            display: none; /* Hidden by default */
+            font-size: 0.9em;
+        }
+        #sidebar h3 {
+            border-bottom: 2px solid #3388ff;
+            padding-bottom: 5px;
+            color: #3388ff;
+            margin-top: 5px;
+        }
+        .data-section {
+            margin-bottom: 15px;
+            padding: 10px;
+            border: 1px solid #eee;
+            border-radius: 5px;
+        }
+        .data-section h4 {
+            margin-top: 0;
+            color: #555;
+            font-size: 1.1em;
+        }
+        .loading-text {
+            color: orange;
+            font-weight: bold;
+        }
+        .result-value {
+            font-weight: bold;
+            color: #008000;
+        }
+        .result-unit {
+            font-size: 0.8em;
+            color: #777;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="controls">
+        <label for="csvFileInput"><b>Upload your CSV file:</b></label>
+        <input type="file" id="csvFileInput" accept=".csv">
+    </div>
+    
+    <div id="main-container">
+        <div id="map"></div>
+        <div id="sidebar">
+            <h2>Solar Feasibility Report 💡</h2>
+            <div id="report-content">
+                <p>Click on any marker or geometry on the map to generate the detailed cost-benefit analysis.</p>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- CONSTANTS AND DEFAULTS (For Bangladesh Context) ---
+        const USABLE_AREA_FACTOR = 0.75;           // 75% of total area is usable
+        const PANEL_DENSITY_SQM_PER_KWP = 6.5;     // 6.5 m² per kWp capacity
+        const SYSTEM_PERFORMANCE_RATIO = 0.80;     // 80% System losses (inverter, dust, wiring)
+        const AVG_ELECTRICITY_PRICE_BDT_PER_KWH = 7.50; // Simple average price for residential (BDT/kWh)
+        const AVG_RESIDENTIAL_CONSUMPTION_KWH_MONTH = 250; // Typical monthly consumption (kWh)
+        const CAPITAL_COST_BDT_PER_KWP = 55000;    // Approx. installation cost (BDT/kWp)
+        const NASA_API_URL = "https://power.larc.nasa.gov/api/temporal/daily/point";
+        const SOLAR_PARAMETER = 'ALLSKY_SFC_SW_DWN';
+        const START_DATE = 20230101;
+        const END_DATE = 20231231;
+        const DAYS_IN_YEAR = 365;
+
+        // --- MAP INITIALIZATION ---
+        const map = L.map('map').setView([23.8, 90.4], 10); // Default view (near Dhaka)
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '&copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+        }).addTo(map);
+
+        let dataGroup = L.featureGroup().addTo(map);
+        const sidebar = document.getElementById('sidebar');
+        const reportContent = document.getElementById('report-content');
+
+        // --- CORE LOGIC: CSV PARSING ---
+        document.getElementById('csvFileInput').addEventListener('change', (event) => {
+            const file = event.target.files[0];
+            if (!file) return;
+            dataGroup.clearLayers();
+            sidebar.style.display = 'none'; // Hide sidebar on new upload
+
+            Papa.parse(file, {
+                header: true,
+                dynamicTyping: true,
+                skipEmptyLines: true,
+                complete: (results) => {
+                    processData(results.data);
+                },
+                error: (err) => {
+                    alert("Error parsing CSV: " + err.message);
+                }
+            });
+        });
+
+        function processData(data) {
+            if (!data || data.length === 0) return;
+
+            data.forEach(row => {
+                if (!row.latitude || !row.longitude || !row.geometry || !row.area) return;
+
+                // 1. Visualize WKT Geometry
+                try {
+                    const geojson = wellknown.parse(row.geometry);
+                    const geometryLayer = L.geoJSON(geojson, {
+                        style: { color: "#3388ff", weight: 3, opacity: 0.8 }
+                    });
+                    geometryLayer.on('click', () => {
+                        handleLayerClick(row);
+                    });
+                    dataGroup.addLayer(geometryLayer);
+                } catch (e) {
+                    console.error("WKT Error:", e);
+                }
+
+                // 2. Visualize Lat/Lon Point
+                const marker = L.marker([row.latitude, row.longitude]);
+                marker.on('click', () => {
+                    handleLayerClick(row);
+                });
+                dataGroup.addLayer(marker);
+            });
+
+            if (dataGroup.getLayers().length > 0) {
+                map.fitBounds(dataGroup.getBounds());
+            }
+        }
+
+        // --- SIDEBAR HANDLER AND API CALL ---
+        function handleLayerClick(row) {
+            sidebar.style.display = 'block'; // Show the side dock
+            
+            // 1. Initial content from CSV
+            let initialContent = `
+                <h3>Location: ${row.building_id || 'N/A'}</h3>
+                <div class="data-section">
+                    <h4>📐 Input Data (from CSV)</h4>
+                    <p><b>Latitude:</b> ${row.latitude}</p>
+                    <p><b>Longitude:</b> ${row.longitude}</p>
+                    <p><b>Total Area:</b> <span class="result-value">${row.area.toFixed(2)}</span> <span class="result-unit">m²</span></p>
+                    <p><b>Usable Solar Area:</b> <span class="result-value">${(row.area * USABLE_AREA_FACTOR).toFixed(2)}</span> <span class="result-unit">m²</span></p>
+                </div>
+                <div id="solar-analysis-section" class="data-section">
+                    <h4>☀️ Solar Performance Analysis</h4>
+                    <p class="loading-text">Fetching solar data from NASA POWER... ⏳</p>
+                </div>
+                <div id="cba-section" class="data-section">
+                    <h4>💰 Cost-Benefit Analysis</h4>
+                    <p class="loading-text">Awaiting solar data for calculations... ⏳</p>
+                </div>
+            `;
+            reportContent.innerHTML = initialContent;
+            
+            // 2. Fetch the data and run calculations
+            fetchSolarDataAndRunCBA(row);
+        }
+
+        async function fetchSolarDataAndRunCBA(row) {
+            const analysisSection = document.getElementById('solar-analysis-section');
+            const cbaSection = document.getElementById('cba-section');
+            
+            const params = new URLSearchParams({
+                parameters: SOLAR_PARAMETER,
+                community: 're',
+                longitude: row.longitude,
+                latitude: row.latitude,
+                start: START_DATE,
+                end: END_DATE,
+                format: 'json'
+            });
+            const url = `${NASA_API_URL}?${params.toString()}`;
+
+            try {
+                const response = await fetch(url);
+                if (!response.ok) throw new Error(`API Error: ${response.status} ${response.statusText}`);
+                const data = await response.json();
+                
+                const irradData = data.properties.parameter[SOLAR_PARAMETER];
+                if (!irradData) throw new Error(`Parameter '${SOLAR_PARAMETER}' not found in API response.`);
+
+                const values = Object.values(irradData);
+                const validValues = values.filter(v => v > -999); // Filter out missing data
+                if (validValues.length === 0) throw new Error("No valid solar data found for the period.");
+
+                const avgIrradiance = validValues.reduce((a, b) => a + b, 0) / validValues.length;
+                
+                // --- CALCULATE SOLAR METRICS ---
+                const usableArea = row.area * USABLE_AREA_FACTOR;
+                
+                // 1. System Capacity (kWp)
+                const systemCapacity_kWp = usableArea / PANEL_DENSITY_SQM_PER_KWP;
+                
+                // 2. Annual Energy Production (kWh/year)
+                // P_out = Capacity(kWp) * Irradiance (kWh/m²/day) * Days/year * PR
+                // NOTE: NASA data is typically in kWh/m²/day for the global horizontal irradiance (GHI) or tilted surface.
+                // However, for system sizing in this simplified model:
+                // Annual Output (kWh) = Capacity (kWp) * Avg_Irradiance (kWh/m²/day) * Days/year * PR
+                // This formula is a simplified model of the PVSyst formula.
+                const annualEnergy_kWh = systemCapacity_kWp * avgIrradiance * DAYS_IN_YEAR * SYSTEM_PERFORMANCE_RATIO;
+                
+                // 3. Monthly Energy Production (kWh/month)
+                const monthlyEnergy_kWh = annualEnergy_kWh / 12;
+
+                // --- CALCULATE COST-BENEFIT ---
+                
+                // 4. Initial Cost (BDT)
+                const initialCost_BDT = systemCapacity_kWp * CAPITAL_COST_BDT_PER_KWP;
+
+                // 5. Monthly Savings (BDT/month)
+                const monthlySavings_BDT = monthlyEnergy_kWh * AVG_ELECTRICITY_PRICE_BDT_PER_KWH;
+
+                // 6. Savings as Percentile of Avg. Consumption
+                const percentileDifference = (monthlyEnergy_kWh / AVG_RESIDENTIAL_CONSUMPTION_KWH_MONTH) * 100;
+                
+                // 7. Simple Payback Period (Years)
+                const annualSavings_BDT = monthlySavings_BDT * 12;
+                const simplePayback_Years = initialCost_BDT / annualSavings_BDT;
+
+
+                // --- UPDATE SIDEBAR ---
+                analysisSection.innerHTML = `
+                    <h4>☀️ Solar Performance Analysis</h4>
+                    <p><b>Avg. Solar Irradiance:</b> <span class="result-value">${avgIrradiance.toFixed(3)}</span> <span class="result-unit">kWh/m²/day (2023 Avg.)</span></p>
+                    <p><b>Suggested System Capacity:</b> <span class="result-value">${systemCapacity_kWp.toFixed(2)}</span> <span class="result-unit">kWp</span></p>
+                    <p><b>Estimated Monthly Production:</b> <span class="result-value">${monthlyEnergy_kWh.toFixed(0)}</span> <span class="result-unit">kWh/month</span></p>
+                `;
+
+                cbaSection.innerHTML = `
+                    <h4>💰 Cost-Benefit Analysis (Based on BDT 7.50/kWh)</h4>
+                    <p><b>Estimated Initial Cost:</b> <span class="result-value">৳${(initialCost_BDT / 1000).toFixed(1)}</span> <span class="result-unit">Thousand BDT</span></p>
+                    <p><b>Estimated Monthly Savings:</b> <span class="result-value">৳${monthlySavings_BDT.toFixed(0)}</span> <span class="result-unit">BDT/month</span></p>
+                    <p><b>Simple Payback Period:</b> <span class="result-value">${simplePayback_Years.toFixed(1)}</span> <span class="result-unit">Years</span></p>
+                    <p><b>Grid Energy Offset:</b> <span class="result-value">${percentileDifference.toFixed(0)}%</span> <span class="result-unit">of typical ${AVG_RESIDENTIAL_CONSUMPTION_KWH_MONTH} kWh/month consumption in Bangladesh</span></p>
+                `;
+
+            } catch (err) {
+                console.error("CBA Error:", err);
+                analysisSection.innerHTML = `<p class="loading-text" style="color: red;">Error: Could not complete analysis. ${err.message}</p>`;
+                cbaSection.innerHTML = '';
+            }
+        }
+    </script>
+</body>
+</html>

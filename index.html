@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Phase 6: Solar Analysis Dashboard</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+     integrity="sha26-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+     crossorigin=""/>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+     integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+     crossorigin=""></script>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+
+    <script src="https://unpkg.com/wellknown@0.5.0/wellknown.js"></script>
+
+    <style>
+        body { 
+            margin: 0; padding: 0; 
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; 
+            display: flex; 
+            flex-direction: column; 
+            height: 100vh;
+            overflow: hidden; /* Prevents page scroll */
+        }
+        #controls { 
+            padding: 10px; 
+            background-color: #f8f8f8; 
+            border-bottom: 1px solid #ccc; 
+            z-index: 1001; /* Above all */
+        }
+        #main-container {
+            position: relative; /* Crucial for positioning the bottom bar */
+            flex-grow: 1;
+        }
+        #map { 
+            height: 100%;
+            width: 100%;
+        }
+        
+        /* --- NEW: Animated Bottom Bar Styles --- */
+        #bottom-bar {
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            height: 380px; /* Taller for more data */
+            background-color: #ffffff;
+            border-top: 1px solid #ddd;
+            box-shadow: 0 -4px 12px rgba(0,0,0,0.1);
+            z-index: 1000; /* On top of map */
+            padding: 20px;
+            box-sizing: border-box;
+
+            /* Animation: Starts off-screen at the bottom */
+            transform: translateY(100%);
+            transition: transform 0.4s ease-in-out;
+        }
+        /* This class is added by JS to trigger the slide-in animation */
+        #bottom-bar.visible {
+            transform: translateY(0);
+        }
+
+        /* NEW: Wrapper for the 3-column layout */
+        #report-content-wrapper {
+            display: flex;
+            justify-content: space-between;
+            gap: 20px;
+            height: 100%;
+        }
+        
+        /* --- End New Styles --- */
+
+        #bottom-bar h3 {
+            border-bottom: 2px solid #3388ff;
+            padding-bottom: 5px;
+            color: #3388ff;
+            margin-top: 0;
+        }
+        .data-section {
+            flex: 1; /* Each column takes 1/3 of the space */
+            border: 1px solid #eee;
+            border-radius: 8px;
+            padding: 15px;
+            overflow-y: auto;
+            background-color: #fdfdfd;
+        }
+        .data-section h4 {
+            margin-top: 0;
+            color: #333;
+            font-size: 1.1em;
+            border-bottom: 1px solid #eee;
+            padding-bottom: 8px;
+        }
+        .loading-text { color: orange; font-weight: bold; }
+        .result-value { font-weight: bold; color: #008000; }
+        .result-unit { font-size: 0.8em; color: #777; }
+        
+        /* New Close Button for Bottom Bar */
+        #close-bar {
+            position: absolute;
+            top: 10px;
+            right: 20px;
+            font-size: 24px;
+            font-weight: bold;
+            color: #999;
+            background: none;
+            border: none;
+            cursor: pointer;
+        }
+        #close-bar:hover {
+            color: #000;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="controls">
+        <label for="csvFileInput"><b>Upload your CSV file:</b></label>
+        <input type="file" id="csvFileInput" accept=".csv">
+    </div>
+    
+    <div id="main-container">
+        <div id="map"></div>
+        
+        <div id="bottom-bar">
+            <button id="close-bar" title="Close">&times;</button>
+            <h3 id="report-title">Solar Feasibility Report</h3>
+            
+            <div id="report-content-wrapper">
+                <div id="input-data-section" class="data-section">
+                    <h4>📐 Input Data</h4>
+                    <p>Click on a location...</p>
+                </div>
+                <div id="solar-analysis-section" class="data-section">
+                    <h4>☀️ Solar Analysis</h4>
+                    <p>Click on a location...</p>
+                </div>
+                <div id="cba-section" class="data-section">
+                    <h4>💰 Cost-Benefit</h4>
+                    <p>Click on a location...</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- CONSTANTS AND DEFAULTS ---
+        const M2_TO_FT2 = 10.7639;
+        const USABLE_AREA_FACTOR = 0.75;
+        const PANEL_DENSITY_SQM_PER_KWP = 6.5;
+        const SYSTEM_PERFORMANCE_RATIO = 0.80;
+        const AVG_ELECTRICITY_PRICE_BDT_PER_KWH = 7.50;
+        const AVG_RESIDENTIAL_CONSUMPTION_KWH_MONTH = 250;
+        const CAPITAL_COST_BDT_PER_KWP = 55000;
+        const NASA_API_URL = "https://power.larc.nasa.gov/api/temporal/daily/point";
+        const SOLAR_PARAMETER = 'ALLSKY_SFC_SW_DWN';
+        const START_DATE = 20230101;
+        const END_DATE = 20231231;
+        const DAYS_IN_YEAR = 365;
+
+        // --- MAP INITIALIZATION ---
+        const map = L.map('map').setView([23.8, 90.4], 10);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '&copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+        }).addTo(map);
+
+        let dataGroup = L.featureGroup().addTo(map);
+        
+        // --- UPDATED: Element Selectors ---
+        const bottomBar = document.getElementById('bottom-bar');
+        const reportTitle = document.getElementById('report-title');
+        const inputSection = document.getElementById('input-data-section');
+        const analysisSection = document.getElementById('solar-analysis-section');
+        const cbaSection = document.getElementById('cba-section');
+        const closeBarButton = document.getElementById('close-bar');
+
+        // --- Helper function for formatting area ---
+        function formatArea(area_m2) {
+            const area_ft2 = area_m2 * M2_TO_FT2;
+            return `
+                <span class="result-value">${area_m2.toFixed(2)}</span> <span class="result-unit">m²</span> / 
+                <span class="result-value">${area_ft2.toFixed(2)}</span> <span class="result-unit">ft²</span>
+            `;
+        }
+
+        // --- CORE LOGIC: CSV PARSING ---
+        document.getElementById('csvFileInput').addEventListener('change', (event) => {
+            const file = event.target.files[0];
+            if (!file) return;
+            dataGroup.clearLayers();
+            bottomBar.classList.remove('visible'); // Hide bar on new upload
+            Papa.parse(file, {
+                header: true, dynamicTyping: true, skipEmptyLines: true,
+                complete: (results) => { processData(results.data); },
+                error: (err) => { alert("Error parsing CSV: " + err.message); }
+            });
+        });
+
+        function processData(data) {
+            if (!data || data.length === 0) return;
+            data.forEach(row => {
+                if (!row.latitude || !row.longitude || !row.geometry || !row.area) return;
+                // 1. Visualize WKT
+                try {
+                    const geojson = wellknown.parse(row.geometry);
+                    const geometryLayer = L.geoJSON(geojson, { style: { color: "#3388ff", weight: 3, opacity: 0.8 } });
+                    geometryLayer.on('click', () => { handleLayerClick(row); });
+                    dataGroup.addLayer(geometryLayer);
+                } catch (e) { console.error("WKT Error:", e); }
+                // 2. Visualize Point
+                const marker = L.marker([row.latitude, row.longitude]);
+                marker.on('click', () => { handleLayerClick(row); });
+                dataGroup.addLayer(marker);
+            });
+            if (dataGroup.getLayers().length > 0) {
+                map.fitBounds(dataGroup.getBounds());
+            }
+        }
+
+        // --- BAR HANDLER AND API CALL ---
+        
+        // Event listener for the close button
+        closeBarButton.addEventListener('click', () => {
+            bottomBar.classList.remove('visible');
+        });
+
+        // NEW: Click on map to hide the bar
+        map.on('click', () => {
+            bottomBar.classList.remove('visible');
+        });
+
+        // UPDATED: handleLayerClick function
+        function handleLayerClick(row) {
+            // 1. Animated Zoom
+            map.flyTo([row.latitude, row.longitude], map.getMaxZoom(), {
+                duration: 1.0 
+            });
+
+            // 2. Show bottom bar with animation
+            bottomBar.classList.add('visible');
+            
+            // 3. Set Title
+            reportTitle.innerText = `Solar Feasibility Report: ${row.building_id || 'N/A'}`;
+
+            // 4. Populate Static "Input Data" Column
+            inputSection.innerHTML = `
+                <h4>📐 Input Data</h4>
+                <p><b>Latitude:</b> ${row.latitude}</p>
+                <p><b>Longitude:</b> ${row.longitude}</p>
+                <p><b>Total Area:</b> ${formatArea(row.area)}</p>
+                <p><b>Usable Area:</b> ${formatArea(row.area * USABLE_AREA_FACTOR)} <span class="result-unit">(at ${USABLE_AREA_FACTOR * 100}%)</span></p>
+            `;
+            
+            // 5. Set Loading State for other columns
+            analysisSection.innerHTML = `
+                <h4>☀️ Solar Analysis</h4>
+                <p class="loading-text">Fetching solar data from NASA... ⏳</p>
+            `;
+            cbaSection.innerHTML = `
+                <h4>💰 Cost-Benefit</h4>
+                <p class="loading-text">Awaiting solar data... ⏳</p>
+            `;
+            
+            // 6. Fetch the data (async)
+            fetchSolarDataAndRunCBA(row);
+        }
+
+        async function fetchSolarDataAndRunCBA(row) {
+            const params = new URLSearchParams({
+                parameters: SOLAR_PARAMETER, community: 're', longitude: row.longitude,
+                latitude: row.latitude, start: START_DATE, end: END_DATE, format: 'json'
+            });
+            const url = `${NASA_API_URL}?${params.toString()}`;
+
+            try {
+                const response = await fetch(url);
+                if (!response.ok) throw new Error(`API Error: ${response.status} ${response.statusText}`);
+                const data = await response.json();
+                
+                const irradData = data.properties.parameter[SOLAR_PARAMETER];
+                if (!irradData) throw new Error(`Parameter '${SOLAR_PARAMETER}' not found.`);
+
+                const values = Object.values(irradData);
+                const validValues = values.filter(v => v > -999);
+                if (validValues.length === 0) throw new Error("No valid solar data found.");
+
+                const avgIrradiance = validValues.reduce((a, b) => a + b, 0) / validValues.length;
+                
+                // --- Calculations ---
+                const usableArea = row.area * USABLE_AREA_FACTOR;
+                const systemCapacity_kWp = usableArea / PANEL_DENSITY_SQM_PER_KWP;
+                const annualEnergy_kWh = systemCapacity_kWp * avgIrradiance * DAYS_IN_YEAR * SYSTEM_PERFORMANCE_RATIO;
+                const monthlyEnergy_kWh = annualEnergy_kWh / 12;
+                const initialCost_BDT = systemCapacity_kWp * CAPITAL_COST_BDT_PER_KWP;
+                const monthlySavings_BDT = monthlyEnergy_kWh * AVG_ELECTRICITY_PRICE_BDT_PER_KWH;
+                const percentileDifference = (monthlyEnergy_kWh / AVG_RESIDENTIAL_CONSUMPTION_KWH_MONTH) * 100;
+                const annualSavings_BDT = monthlySavings_BDT * 12;
+                const simplePayback_Years = initialCost_BDT / annualSavings_BDT;
+
+                // --- UPDATE Sidebar Columns ---
+                analysisSection.innerHTML = `
+                    <h4>☀️ Solar Analysis</h4>
+                    <p><b>Avg. Irradiance:</b> <span class="result-value">${avgIrradiance.toFixed(3)}</span> <span class="result-unit">kWh/m²/day</span></p>
+                    <p><b>Panel Density:</b> ${formatArea(PANEL_DENSITY_SQM_PER_KWP)} <span class="result-unit">per kWp</span></p>
+                    <p><b>System Capacity:</b> <span class="result-value">${systemCapacity_kWp.toFixed(2)}</span> <span class="result-unit">kWp</span></p>
+                    <p><b>Monthly Production:</b> <span class="result-value">${monthlyEnergy_kWh.toFixed(0)}</span> <span class="result-unit">kWh</span></p>
+                `;
+
+                cbaSection.innerHTML = `
+                    <h4>💰 Cost-Benefit</h4>
+                    <p><b>Initial Cost:</b> <span class="result-value">৳${(initialCost_BDT / 1000).toFixed(1)}k</span> <span class="result-unit"> BDT</span></p>
+                    <p><b>Monthly Savings:</b> <span class="result-value">৳${monthlySavings_BDT.toFixed(0)}</span> <span class="result-unit"> BDT</span></p>
+                    <p><b>Payback Period:</b> <span class="result-value">${simplePayback_Years.toFixed(1)}</span> <span class="result-unit"> Yrs</span></p>
+                    <p><b>Grid Offset:</b> <span class="result-value">${percentileDifference.toFixed(0)}%</span> <span class="result-unit">of avg. ${AVG_RESIDENTIAL_CONSUMPTION_KWH_MONTH} kWh bill</span></p>
+                `;
+
+            } catch (err) {
+                console.error("CBA Error:", err);
+                analysisSection.innerHTML = `<p class="loading-text" style="color: red;">Error: ${err.message}</p>`;
+                cbaSection.innerHTML = `<h4>💰 Cost-Benefit</h4><p class="loading-text" style="color: red;">Failed.</p>`;
+            }
+        }
+    </script>
+</body>
+</html>
